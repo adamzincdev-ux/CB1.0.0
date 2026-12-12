@@ -1,7 +1,8 @@
-/* Network-only service worker. Intentionally does not cache pages or Quran data. */
-self.addEventListener('install', event => { self.skipWaiting(); });
-self.addEventListener('activate', event => { event.waitUntil(self.clients.claim()); });
-self.addEventListener('fetch', event => {
-  if (event.request.method !== 'GET') return;
-  event.respondWith(fetch(event.request));
+/* Minimal service worker for PWA installation and lifecycle only.
+   The app intentionally fetches Quran text live and does not cache scripture. */
+self.addEventListener('install', event => {
+  self.skipWaiting();
+});
+self.addEventListener('activate', event => {
+  event.waitUntil(self.clients.claim());
 });

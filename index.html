@@ -1324,12 +1324,16 @@ const SURAHS = [
 
 const AYAT_PER_PAGE = 15;
 // ══ FETCH: LIVE INTERNET ONLY ══
-async function fetchSurah(n) {
+async function fetchSurah(n, signal) {
   // Always fetch live. No ayahs are stored on the device.
   if (!navigator.onLine) throw new Error('offline');
 
   // Explicit edition: Uthmani Arabic text (do not rely on the API default).
-  const res = await fetch(`https://api.alquran.cloud/v1/surah/${n}/quran-uthmani`);
+  // AbortSignal.timeout is not universal, so the caller supplies a controller.
+  const res = await fetch(
+    `https://api.alquran.cloud/v1/surah/${n}/quran-uthmani`,
+    { signal, cache: 'no-store' }
+  );
   if (!res.ok) throw new Error('network');
 
   const payload = await res.json();
@@ -1349,21 +1353,49 @@ async function fetchSurah(n) {
     throw new Error('invalid-ayah-sequence');
   }
 
-  // Basmala is displayed once as a centered heading for every surah
-  // except At-Tawbah. The basmala within An-Naml 27:30 is left untouched.
+  // Show the basmala as a heading, but remove it from the first API ayah
+  // when the edition includes it there. Normalize Uthmani spelling/harakat
+  // so variants such as ٱللَّهِ and اللَّهِ are handled consistently.
   const showBasmala = n !== 9;
-  const basmalaPattern = /^[\s\u064B-\u065F\u0670\u06D6-\u06ED]*بِ?سْمِ?\s+اللَّهِ?\s+الرَّحْمَٰنِ?\s+الرَّحِيمِ?[\s\u064B-\u065F\u0670\u06D6-\u06ED]*/u;
+  const removeLeadingBasmala = value => {
+    const target = 'بسم الله الرحمن الرحيم';
+    let normalized = '';
+    const originalEnds = [];
+    let previousWasSpace = false;
+    for (let i = 0; i < value.length;) {
+      const cp = value.codePointAt(i);
+      const char = String.fromCodePoint(cp);
+      const next = i + char.length;
+      const cleaned = char
+        .replace(/[\u064B-\u065F\u0670\u06D6-\u06ED\u0640]/gu, '')
+        .replace(/[ٱأإآ]/gu, 'ا');
+      for (const unit of cleaned) {
+        if (/\s/u.test(unit)) {
+          if (!previousWasSpace && normalized.length) {
+            normalized += ' ';
+            originalEnds.push(next);
+          }
+          previousWasSpace = true;
+        } else {
+          normalized += unit;
+          originalEnds.push(next);
+          previousWasSpace = false;
+        }
+      }
+      i = next;
+    }
+    if (!normalized.startsWith(target)) return value;
+    const originalEnd = originalEnds[target.length - 1] ?? 0;
+    return value.slice(originalEnd).trimStart();
+  };
 
   if (showBasmala && ayahs.length) {
-    // Remove a leading basmala only when the API includes it in the first
-    // ayah. For Al-Fatihah it is ayah 1, so keep its numbering by omitting
-    // that ayah from the body after moving it to the heading.
     const first = ayahs[0].text;
-    const withoutBasmala = first.replace(basmalaPattern, '').trim();
-    const hasLeadingBasmala = withoutBasmala !== first.trim();
-
-    if (hasLeadingBasmala) {
+    const withoutBasmala = removeLeadingBasmala(first);
+    if (withoutBasmala !== first) {
       if (n === 1 && !withoutBasmala) {
+        // Al-Fatihah's basmala is itself ayah 1; retain its displayed heading
+        // and do not duplicate that same ayah in the body.
         ayahs.shift();
       } else {
         ayahs[0].text = withoutBasmala;
@@ -1371,16 +1403,21 @@ async function fetchSurah(n) {
     }
   }
 
+  // API text is external input. Escape it before placing it inside HTML.
+  const escapeHTML = value => String(value).replace(/[&<>"']/g, char => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  })[char]);
+
   const pages = [];
   const heading = showBasmala
-    ? `<div class="basmala">بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ</div>`
+    ? `<div class="basmala">بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ${n === 1 ? ' <span class="aya-num">﴿1﴾</span>' : ''}</div>`
     : '';
 
   // Keep the basmala heading only at the beginning of the surah.
   for (let i = 0; i < ayahs.length; i += AYAT_PER_PAGE) {
     const chunk = ayahs.slice(i, i + AYAT_PER_PAGE);
     const content = chunk.map(a =>
-      `<span class="aya-text">${a.text}</span> <span class="aya-num">﴿${a.number}﴾</span>`
+      `<span class="aya-text">${escapeHTML(a.text)}</span> <span class="aya-num">﴿${a.number}﴾</span>`
     ).join('<br>');
     pages.push((i === 0 ? heading : '') + content);
   }
@@ -1453,14 +1490,28 @@ function setSurahFilter(filter, button) {
 
 // ══ SURAH MODAL ══
 let activeN = 0, activePg = 0, activePages = [];
+let surahRequestId = 0;
+let surahAbortController = null;
 
-async function openSurah(n) {
+function syncBodyScrollLock() {
+  const anyOverlayOpen = ['modal-overlay', 'about-overlay', 'install-overlay']
+    .some(id => document.getElementById(id)?.classList.contains('open'));
+  document.body.style.overflow = anyOverlayOpen ? 'hidden' : '';
+}
+
+async function openSurah(n, destinationPage = 0, pageAnimation = '') {
+  if (!Number.isInteger(n) || n < 1 || n > SURAHS.length) return;
+
+  const requestId = ++surahRequestId;
+  surahAbortController?.abort();
+  const controller = new AbortController();
+  surahAbortController = controller;
+
   activeN = n; activePg = 0; activePages = [];
-
   document.getElementById('modal-surah-title').textContent = 'سورة ' + SURAHS[n-1].name;
-  document.getElementById('modal-page-lbl').textContent    = '';
+  document.getElementById('modal-page-lbl').textContent = '';
   document.getElementById('modal-overlay').classList.add('open');
-  document.body.style.overflow = 'hidden';
+  syncBodyScrollLock();
 
   const body = document.getElementById('modal-body');
   body.className = 'modal-body';
@@ -1469,26 +1520,34 @@ async function openSurah(n) {
   document.getElementById('btn-next').disabled = true;
   document.getElementById('page-dots').innerHTML = '';
 
+  const timeoutId = setTimeout(() => controller.abort(), 20000);
   try {
-    const result = await fetchSurah(n);
+    const result = await fetchSurah(n, controller.signal);
+    if (requestId !== surahRequestId || !document.getElementById('modal-overlay').classList.contains('open')) return;
     activePages = result.pages;
-    drawPage('');
+    activePg = Math.max(0, Math.min(destinationPage, activePages.length - 1));
+    drawPage(pageAnimation);
   } catch(e) {
+    if (requestId !== surahRequestId) return;
     body.innerHTML = `
       <div class="error-wrap">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-        <div>تعذّر تحميل السورة<br><small>يعرض هذا المصحف القرآن مباشرة من الإنترنت. اتصل بالإنترنت ثم أعد المحاولة.</small></div>
-        <button class="retry-btn" onclick="openSurah(${n})">
+        <div>تعذّر تحميل السورة<br><small>${controller.signal.aborted ? 'انتهت مهلة الاتصال أو أُلغِي الطلب. تحقق من الإنترنت ثم أعد المحاولة.' : 'يعرض هذا المصحف القرآن مباشرة من الإنترنت. اتصل بالإنترنت ثم أعد المحاولة.'}</small></div>
+        <button class="retry-btn" onclick="openSurah(${n}, ${destinationPage}, '${pageAnimation}')">
           <svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 11-2.12-9.36L23 10"/></svg>
           إعادة المحاولة
         </button>
       </div>`;
+  } finally {
+    clearTimeout(timeoutId);
+    if (surahAbortController === controller) surahAbortController = null;
   }
 }
 
 function drawPage(anim) {
   const total = activePages.length;
   const body  = document.getElementById('modal-body');
+  if (!total || !activePages[activePg]) return;
 
   document.getElementById('modal-page-lbl').textContent =
     'الصفحة ' + (activePg + 1) + ' من ' + total;
@@ -1510,25 +1569,48 @@ function drawPage(anim) {
 }
 
 function changePage(dir) {
+  if (!activePages.length || (dir !== 1 && dir !== -1)) return;
+
   const next = activePg + dir;
-  if (!activePages.length || next < 0 || next >= activePages.length) return;
-  activePg = next;
-  drawPage(dir === 1 ? 'anim-l' : 'anim-r');
+  const animation = dir === 1 ? 'anim-l' : 'anim-r';
+
+  if (next >= 0 && next < activePages.length) {
+    activePg = next;
+    drawPage(animation);
+    return;
+  }
+
+  // Move seamlessly across surah boundaries.
+  if (dir === 1 && activeN < SURAHS.length) {
+    openSurah(activeN + 1, 0, animation);
+  } else if (dir === -1 && activeN > 1) {
+    openSurah(activeN - 1, Number.MAX_SAFE_INTEGER, animation);
+  }
 }
 
 function jumpPage(i) {
+  if (!Number.isInteger(i) || i < 0 || i >= activePages.length) return;
   const anim = i > activePg ? 'anim-l' : 'anim-r';
   activePg = i; drawPage(anim);
 }
 
 function closeModal() {
+  ++surahRequestId;
+  surahAbortController?.abort();
+  surahAbortController = null;
   document.getElementById('modal-overlay').classList.remove('open');
-  document.body.style.overflow = '';
+  syncBodyScrollLock();
 }
 
 // ══ ABOUT MODAL ══
-function openAbout()  { document.getElementById('about-overlay').classList.add('open'); document.body.style.overflow='hidden'; }
-function closeAbout() { document.getElementById('about-overlay').classList.remove('open'); document.body.style.overflow=''; }
+function openAbout()  {
+  document.getElementById('about-overlay').classList.add('open');
+  syncBodyScrollLock();
+}
+function closeAbout() {
+  document.getElementById('about-overlay').classList.remove('open');
+  syncBodyScrollLock();
+}
 
 // overlay click to close
 ['modal-overlay','about-overlay'].forEach(id => {
@@ -1540,15 +1622,19 @@ function closeAbout() { document.getElementById('about-overlay').classList.remov
 });
 
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') { closeModal(); closeAbout(); }
+  if (e.key === 'Escape') {
+    closeModal();
+    closeAbout();
+    closeInstallGuide();
+  }
   if (!document.getElementById('modal-overlay').classList.contains('open')) return;
   if (e.key === 'ArrowLeft')  changePage(1);
   if (e.key === 'ArrowRight') changePage(-1);
 });
 
 
-// ══ APPLE-LIKE PAGE SWIPE ══
-// Swipe left = next page; swipe right = previous page.
+// ══ NATURAL PAGE SWIPE ══
+// Swipe right = move right/forward; swipe left = move left/back.
 // Vertical movement remains native scrolling.
 (() => {
   const reader = document.getElementById('modal-body');
@@ -1568,7 +1654,7 @@ document.addEventListener('keydown', e => {
     const dy = event.clientY - startY;
     const threshold = Math.max(58, Math.min(92, window.innerWidth * 0.14));
     if (Math.abs(dx) < threshold || Math.abs(dx) < Math.abs(dy) * 1.28) return;
-    if (dx < 0) changePage(1);
+    if (dx > 0) changePage(1);
     else changePage(-1);
   }, { passive: true });
 
@@ -1614,6 +1700,7 @@ window.addEventListener('appinstalled', () => {
 
 function closeInstallGuide() {
   installOverlay?.classList.remove('open');
+  syncBodyScrollLock();
 }
 
 async function handleInstallClick() {
@@ -1645,6 +1732,7 @@ async function handleInstallClick() {
     steps.innerHTML = '<li>افتح قائمة المتصفح أو خيارات شريط العنوان.</li><li>اختر «تثبيت التطبيق» أو «Install app» أو «Add to Home Screen» إن ظهر الخيار.</li><li>اتبع تعليمات المتصفح لإكمال التثبيت.</li>';
   }
   installOverlay?.classList.add('open');
+  syncBodyScrollLock();
 }
 
 // Register a network-only service worker for install support. It never caches Quran data.
